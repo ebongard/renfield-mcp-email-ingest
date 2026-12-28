@@ -241,5 +241,17 @@ def test_factory_and_imap_default():
 def test_html_body_is_reduced_to_words():
     from renfield_mcp_email_ingest.attachments import parse_message
 
-    raw = b"Content-Type: text/html; charset=utf-8\n\n<style>p{}</style><p>Gr&uuml;&szlig;e</p>"
+    raw = b"Content-Type: text/html; charset=utf-8\n\n<style>p{}</style><p>Gr&uuml;&szlig;e</p><SCRIPT>x</SCRIPT>"
     assert parse_message(raw).body == "Gr\u00fc\u00dfe"
+
+
+@pytest.mark.parametrize("piece", ["<script ", "<", "<style>", "<!--", "<a b='", "&"])
+def test_hostile_html_costs_no_time(piece):
+    import time
+
+    from renfield_mcp_email_ingest.attachments import parse_message
+
+    raw = b"Content-Type: text/html; charset=utf-8\n\n" + piece.encode() * (5_000_000 // len(piece))
+    started = time.monotonic()
+    assert len(parse_message(raw).body) <= 4000
+    assert time.monotonic() - started < 3
