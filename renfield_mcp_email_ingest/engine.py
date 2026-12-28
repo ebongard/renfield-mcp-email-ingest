@@ -100,6 +100,7 @@ class MessageEngine:
         # "retry on the next restart's reconciliation" semantics (a fresh process
         # starts with an empty set), without the per-wake re-loop / notify spam.
         self._exhausted: set[str] = set()
+        self._gave_up: set[str] = set()  # reported once, however often it comes back
         self._retry_tasks: set[asyncio.Task] = set()
         self._stopped = asyncio.Event()
 
@@ -179,7 +180,7 @@ class MessageEngine:
                 logger.info(
                     "mailbox %s: msg %s — %d attachment(s) skipped by gate: %s",
                     self._name, uid, len(rejected),
-                    ", ".join(f"{a.filename}({r})" for a, r in rejected),
+                    ", ".join(sorted({r for _, r in rejected})),
                 )
 
             outcomes: list[PushOutcome] = []
@@ -193,6 +194,7 @@ class MessageEngine:
                     mime=att.mime,
                     sender=parsed.sender,
                     subject=parsed.subject,
+                    **({"body": parsed.body} if self._mailbox.send_body else {}),
                 )
                 outcomes.append(outcome)
                 if outcome.fatal:
@@ -264,13 +266,16 @@ class MessageEngine:
             # session (release inflight + add to _exhausted) so IDLE-wake re-emits
             # don't restart the ladder. The next pod restart re-tries it (fresh
             # _exhausted). Notify ONCE.
+            # A provider that lists by itself brings the message back later.
             self._inflight.discard(uid)
-            self._exhausted.add(uid)
+            if not await self._provider.give_up(uid):
+                self._exhausted.add(uid)
             logger.warning(
                 "mailbox %s: msg %s exhausted %d retries (%s); leaving in inbox",
                 self._name, uid, self._max_retries, reason,
             )
-            if self._on_failed is not None:
+            if self._on_failed is not None and uid not in self._gave_up:
+                self._gave_up.add(uid)
                 await self._on_failed(self._name, uid, f"retry_exhausted: {reason}")
             return
 

@@ -17,9 +17,13 @@ from __future__ import annotations
 
 import email
 import hashlib
+import re
 from dataclasses import dataclass
 from email import policy
 from email.message import EmailMessage
+from html import unescape
+
+_MAX_BODY_CHARS = 4000
 
 
 @dataclass(frozen=True)
@@ -39,6 +43,7 @@ class ParsedMessage:
     sender: str
     subject: str
     attachments: tuple[Attachment, ...]
+    body: str = ""  # plain-text excerpt
 
 
 def _decode_header(msg: EmailMessage, name: str) -> str:
@@ -48,6 +53,19 @@ def _decode_header(msg: EmailMessage, name: str) -> str:
         value = msg.get(name)
         return str(value).strip() if value is not None else ""
     except Exception:  # noqa: BLE001 - a malformed header must never crash ingest
+        return ""
+
+
+def _body_text(msg: EmailMessage) -> str:
+    """An excerpt of the mail text, HTML reduced to its words. Never raises."""
+    try:
+        part = msg.get_body(preferencelist=("plain", "html"))
+        text = part.get_content() if part is not None else ""
+        if part is not None and part.get_content_subtype() == "html":
+            text = re.sub(r"(?is)<(script|style)\b.*?</\1\s*>", " ", text)
+            text = unescape(re.sub(r"<[^>]*>", " ", text))
+        return " ".join(text.split())[:_MAX_BODY_CHARS]
+    except Exception:  # noqa: BLE001 - a malformed body must never cost the attachments
         return ""
 
 
@@ -97,4 +115,5 @@ def parse_message(raw: bytes) -> ParsedMessage:
         sender=_decode_header(msg, "From"),
         subject=_decode_header(msg, "Subject"),
         attachments=tuple(attachments),
+        body=_body_text(msg),
     )

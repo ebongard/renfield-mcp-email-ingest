@@ -39,8 +39,8 @@ async def _push(p):
 async def test_200_status_maps_to_move(monkeypatch, status, expected):
     def handler(request):
         assert request.headers["authorization"] == "Bearer tok"
-        assert request.headers[CONTRACT_HEADER.lower()] == "1"
-        return httpx.Response(200, json={"status": status, "document_id": 7, "contract_version": "1"})
+        assert request.headers[CONTRACT_HEADER.lower()] == "2"
+        return httpx.Response(200, json={"status": status, "document_id": 7, "contract_version": "2"})
 
     _patch_transport(monkeypatch, handler)
     out = await _push(_pusher())
@@ -57,7 +57,7 @@ async def test_metadata_carries_mailbox_and_message(monkeypatch):
         start = body.index("{")
         # find the matching brace for the metadata object (no nested braces here)
         captured["meta"] = json.loads(body[start:body.index("}", start) + 1])
-        return httpx.Response(200, json={"status": "ingested", "contract_version": "1"})
+        return httpx.Response(200, json={"status": "ingested", "contract_version": "2"})
 
     _patch_transport(monkeypatch, handler)
     await _push(_pusher())

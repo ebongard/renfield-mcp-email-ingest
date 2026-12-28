@@ -20,3 +20,14 @@ mailboxes:
     inbox: INBOX                 # folder to watch via IMAP IDLE
     processed_folder: Verarbeitet  # messages move here once an attachment ingests
     failed_folder: Fehler          # messages move here on a terminal failure
+  # A read-only Exchange mailbox (e.g. a person's own). Never moved, never
+  # flagged; only mail received after start_at is looked at. Pair it with
+  # "triage" in the backend's routing table so that only invoices are filed.
+  # - id: alice
+  #   provider: ews
+  #   url: https://exchange.example.com/EWS/Exchange.asmx
+  #   username_env: ALICE_EWS_USER
+  #   password_env: ALICE_EWS_PASS
+  #   start_at: "2026-01-01T00:00:00+01:00"
+  #   poll_seconds: 120
+  #   send_body: true
