@@ -1,0 +1,257 @@
+"""The read-only Exchange provider, against an Exchange server faked over HTTP.
+All mails are invented."""
+
+import base64
+import re
+import threading
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import pytest
+from pydantic import ValidationError
+
+from renfield_mcp_email_ingest.config import Config, Mailbox
+from renfield_mcp_email_ingest.contract import AttachmentMove
+from renfield_mcp_email_ingest.engine import MessageEngine
+from renfield_mcp_email_ingest.providers.ews import EwsProvider
+from renfield_mcp_email_ingest.pusher import PushOutcome
+from renfield_mcp_email_ingest.registry import make_provider
+
+from .fakes import FakePusher
+from .msgbuild import build_message
+
+NS = (
+    'xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" '
+    'xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"'
+)
+READ_ONLY = {"ConvertId", "GetFolder", "FindFolder", "FindItem", "GetItem"}
+OK = PushOutcome(move=AttachmentMove.PROCESSED, status="triaged")
+LATER = PushOutcome(move=AttachmentMove.LEAVE, http_status=503)
+
+
+def _response(op: str, inner: str, code: str = "NoError") -> str:
+    cls = "Success" if code == "NoError" else "Error"
+    text = "" if code == "NoError" else "<m:MessageText>x</m:MessageText>"
+    return (
+        f'<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">'
+        f'<s:Header><t:ServerVersionInfo MajorVersion="15" MinorVersion="1" MajorBuildNumber="2507" '
+        f'MinorBuildNumber="6" Version="V2017_07_11" {NS}/></s:Header><s:Body><m:{op}Response {NS}>'
+        f'<m:ResponseMessages><m:{op}ResponseMessage ResponseClass="{cls}">{text}'
+        f"<m:ResponseCode>{code}</m:ResponseCode>{inner}</m:{op}ResponseMessage></m:ResponseMessages>"
+        f"</m:{op}Response></s:Body></s:Envelope>"
+    )
+
+
+class FakeExchange:
+    def __init__(self):
+        self.mails: dict[str, bytes] = {}
+        self.unconvertible: set[str] = set()
+        self.ops: list[str] = []
+        self.bodies: list[str] = []
+        self.down = False
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+                op = re.search(r"Body[^>]*><(?:\w+:)?(\w+)", body).group(1)
+                fake.ops.append(op)
+                fake.bodies.append(body)
+                data = fake.answer(op, body).encode()
+                self.send_response(500 if fake.down else 200)
+                self.send_header("Content-Type", "text/xml; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}/EWS/Exchange.asmx"
+
+    def answer(self, op: str, body: str) -> str:
+        if self.down:
+            return ""
+        if op == "GetFolder":
+            return _response(op, (
+                '<m:Folders><t:Folder><t:FolderId Id="in" ChangeKey="k"/><t:FolderClass>IPF.Note</t:FolderClass>'
+                "<t:DisplayName>Inbox</t:DisplayName></t:Folder></m:Folders>"
+            ))
+        if op == "ConvertId":  # exchangelib asks for the server version with it
+            return _response(op, "")
+        if op == "FindItem":
+            items = "".join(
+                f'<t:Message><t:ItemId Id="{i}" ChangeKey="ck"/></t:Message>' for i in self.mails
+            )
+            return _response(op, (
+                f'<m:RootFolder TotalItemsInView="{len(self.mails)}" IncludesLastItemInRange="true">'
+                f"<t:Items>{items}</t:Items></m:RootFolder>"
+            ))
+        if op == "GetItem":
+            uid = re.search(r'ItemId Id="([^"]+)"', body).group(1)
+            if uid in self.unconvertible:
+                return _response(op, "<m:Items/>", "ErrorMimeContentConversionFailed")
+            if uid not in self.mails:
+                return _response(op, "<m:Items/>", "ErrorItemNotFound")
+            mime = base64.b64encode(self.mails[uid]).decode()
+            return _response(op, (
+                f'<m:Items><t:Message><t:MimeContent CharacterSet="UTF-8">{mime}</t:MimeContent>'
+                f'<t:ItemId Id="{uid}" ChangeKey="ck"/></t:Message></m:Items>'
+            ))
+        raise AssertionError(f"unexpected operation {op}")
+
+
+@pytest.fixture
+def exchange(monkeypatch):
+    monkeypatch.setenv("T_USER", "alice@example.org")
+    monkeypatch.setenv("T_PASS", "invented")
+    fake = FakeExchange()
+    yield fake
+    fake.server.shutdown()
+
+
+def _mailbox(**over) -> Mailbox:
+    base = dict(
+        id="alice", provider="ews", url="https://x/EWS/Exchange.asmx", username_env="T_USER",
+        password_env="T_PASS", start_at=datetime.now(timezone.utc) - timedelta(days=1), send_body=True,
+    )
+    return Mailbox(**{**base, **over})
+
+
+def _provider(exchange, **over) -> EwsProvider:
+    mailbox = _mailbox(**over)
+    object.__setattr__(mailbox, "url", exchange.url)  # plain http only in this test
+    return EwsProvider(mailbox)
+
+
+def _engine(provider, pusher, **over) -> MessageEngine:
+    config = Config(renfield_url="http://r", ingest_token="t", allowed_extensions=("pdf",))
+    return MessageEngine(
+        config=config, mailbox=provider._mailbox, provider=provider, pusher=pusher,
+        retry_base_seconds=0, **over,
+    )
+
+
+PDF = ("rechnung.pdf", b"%PDF invented", "application", "pdf")
+
+
+async def test_mail_is_pushed_once_and_the_mailbox_is_left_alone(exchange):
+    exchange.mails["AAMk1"] = build_message(attachments=[PDF])
+    provider, pusher = _provider(exchange), FakePusher(OK)
+    engine = _engine(provider, pusher)
+    await engine._reconcile_unseen()
+    await engine._reconcile_unseen()
+    assert len(pusher.calls) == 1
+    assert pusher.calls[0]["file_bytes"] == PDF[1]
+    assert "body" in pusher.calls[0]
+    assert set(exchange.ops) <= READ_ONLY
+    assert provider.connected and provider.last_error is None
+
+
+async def test_mail_without_a_usable_attachment_is_left_alone(exchange):
+    exchange.mails["AAMk1"] = build_message(attachments=[("a.exe", b"x", "application", "octet-stream")])
+    pusher = FakePusher(OK)
+    engine = _engine(_provider(exchange), pusher)
+    await engine._reconcile_unseen()
+    await engine._reconcile_unseen()
+    assert pusher.calls == [] and set(exchange.ops) <= READ_ONLY
+    assert exchange.ops.count("GetItem") == 1
+
+
+async def test_only_recent_mail_with_attachments_is_asked_for(exchange):
+    await _provider(exchange, start_at="2020-01-01T00:00:00+01:00").list_unseen()
+    find = next(b for b in exchange.bodies if "FindItem" in b)
+    assert "HasAttachments" in find
+    asked = datetime.fromisoformat(re.search(r'Value="(20[^"]+)"', find).group(1).replace("Z", "+00:00"))
+    assert timedelta(days=13) < datetime.now(timezone.utc) - asked < timedelta(days=15)
+
+
+async def test_start_at_is_never_undercut(exchange):
+    start = datetime.now(timezone.utc) - timedelta(hours=1)
+    assert _provider(exchange, start_at=start)._since() == start
+
+
+async def test_retries_ran_out_then_offered_again_and_reported_once(exchange, monkeypatch):
+    exchange.mails["AAMk1"] = build_message(attachments=[PDF])
+    reports = []
+
+    async def on_failed(*args):
+        reports.append(args)
+
+    provider, pusher = _provider(exchange), FakePusher(LATER)
+    engine = _engine(provider, pusher, on_failed=on_failed, max_retries=1)
+    await engine._reconcile_unseen()
+    assert await provider.list_unseen() == []  # pausing
+    provider._not_before = {}
+    await engine._reconcile_unseen()
+    assert len(pusher.calls) == 2 and len(reports) == 1
+
+
+@pytest.mark.parametrize("gone", [True, False])
+async def test_unreadable_message_is_dropped_not_retried(exchange, gone):
+    exchange.mails["AAMk1"] = b"x"
+    provider = _provider(exchange)
+    assert await provider.list_unseen() == ["AAMk1"]
+    if gone:
+        exchange.mails.pop("AAMk1")
+    else:
+        exchange.unconvertible.add("AAMk1")
+    assert await provider.fetch_raw("AAMk1") is None
+    assert await provider.list_unseen() == []
+
+
+async def test_outage_is_reported_once_and_recovers(exchange):
+    provider, reports = _provider(exchange), []
+
+    async def hook(*args):
+        reports.append(args)
+
+    provider.set_disconnect_hook(hook)
+    exchange.mails["AAMk1"] = b"x"
+    assert await provider.list_unseen() == ["AAMk1"]
+    exchange.down = True
+    for _ in range(2):
+        with pytest.raises(Exception):  # noqa: B017 - any transport error
+            await provider.list_unseen()
+    assert len(reports) == 1 and not provider.connected
+    exchange.down = False
+    assert await provider.list_unseen() == ["AAMk1"] and provider.connected
+
+
+@pytest.mark.parametrize("bad", [
+    {"url": "http://x"}, {"start_at": None}, {"start_at": "2026-01-01T00:00:00"}, {"poll_seconds": 1},
+])
+def test_config_is_checked(bad):
+    with pytest.raises(ValidationError):
+        _mailbox(**bad)
+
+
+def test_factory_and_imap_default():
+    assert isinstance(make_provider(_mailbox()), EwsProvider)
+    with pytest.raises(ValidationError):
+        Mailbox(id="x", username_env="a", password_env="b")
+
+
+def test_html_body_is_reduced_to_words():
+    from renfield_mcp_email_ingest.attachments import parse_message
+
+    raw = b"Content-Type: text/html; charset=utf-8\n\n<style>p{}</style><p>Gr&uuml;&szlig;e</p><SCRIPT>x</SCRIPT>"
+    assert parse_message(raw).body == "Gr\u00fc\u00dfe"
+
+
+@pytest.mark.parametrize("piece", ["<script ", "<", "<style>", "<!--", "<a b='", "&"])
+def test_hostile_html_costs_no_time(piece):
+    import time
+
+    from renfield_mcp_email_ingest.attachments import parse_message
+
+    raw = b"Content-Type: text/html; charset=utf-8\n\n" + piece.encode() * (5_000_000 // len(piece))
+    started = time.monotonic()
+    assert len(parse_message(raw).body) <= 4000
+    assert time.monotonic() - started < 3

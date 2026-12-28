@@ -78,6 +78,16 @@ the IMAP connection + a routing `id` + the move-folder names. **No owner/tier/KB
 — those are server-authoritative. IMAP credentials are referenced by **env-var
 name** (kept in a Secret), never inlined.
 
+### Exchange mailboxes (read-only)
+
+`provider: ews` watches an Exchange inbox without changing it: only FindItem and
+GetItem are sent, nothing is moved or marked as read. It asks every
+`poll_seconds` (default 120) for mail with attachments received after `start_at`
+(required). After a restart the last 14 days are offered again; the backend
+recognises what it already handled. `send_body: true` adds an excerpt of the
+mail text for a backend mailbox with invoice triage. See
+`config/mailboxes.example.yaml`.
+
 ## Run
 
 ```bash

@@ -15,6 +15,7 @@ tier/owner — the backend owns the sphere routing.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from dataclasses import dataclass
@@ -80,6 +81,7 @@ class RenfieldPusher:
         mime: str | None,
         sender: str | None = None,
         subject: str | None = None,
+        body: str | None = None,
     ) -> PushOutcome:
         metadata = json.dumps(
             {
@@ -90,11 +92,13 @@ class RenfieldPusher:
                 "mime": mime,
                 "sender": sender,
                 "subject": subject,
+                **({"body": body} if body else {}),
             }
         )
         files = {"file": (filename, file_bytes, mime or "application/octet-stream")}
         data = {"metadata": metadata}
-        ref = f"{mailbox_id}/{message_id}/{filename}"
+        # Hashes only: a file name is content and does not belong in the log.
+        ref = f"{mailbox_id}/{hashlib.sha256(message_id.encode()).hexdigest()[:12]}/{sha256[:12]}"
         try:
             async with httpx.AsyncClient(timeout=self._timeout) as client:
                 resp = await client.post(

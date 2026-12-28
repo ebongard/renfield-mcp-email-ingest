@@ -82,6 +82,11 @@ class MailboxProvider(abc.ABC):
         """Flag a message ``\\Seen`` (so reconciliation skips it) without moving
         it. Used for messages with no ingestable attachments."""
 
+    async def give_up(self, uid: str) -> bool:
+        """The message's retries ran out. True = this provider offers it again
+        later by itself; False (IMAP) = the engine parks it."""
+        return False
+
     @property
     @abc.abstractmethod
     def connected(self) -> bool:

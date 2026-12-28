@@ -20,7 +20,7 @@ from enum import Enum
 
 # Mirror of the backend's EMAIL_INGEST_CONTRACT_VERSION. Sent on every push in
 # the request header below; the backend echoes its own version in the response.
-EMAIL_INGEST_CONTRACT_VERSION = "1"
+EMAIL_INGEST_CONTRACT_VERSION = "2"  # 2: status "triaged", metadata "body"
 CONTRACT_HEADER = "X-Email-Ingest-Contract"
 
 # The push + health endpoint paths on the Renfield backend.
@@ -29,13 +29,14 @@ HEALTH_PATH = "/api/email-ingest/health"
 
 
 class IngestStatus(str, Enum):
-    """The 4-state per-attachment response the backend returns. Names are part of
+    """The per-attachment response the backend returns. Names are part of
     the cross-repo seam — do not rename without a contract-version bump."""
 
     INGESTED = "ingested"
     DUPLICATE = "duplicate"
     RETRY = "retry"
     FAILED = "failed"
+    TRIAGED = "triaged"  # judged by the backend, not filed; nothing left to do here
 
 
 class AttachmentMove(str, Enum):
@@ -61,6 +62,7 @@ class MessageDisposition(str, Enum):
 _ATTACHMENT_MOVE_BY_STATUS = {
     IngestStatus.INGESTED: AttachmentMove.PROCESSED,
     IngestStatus.DUPLICATE: AttachmentMove.PROCESSED,
+    IngestStatus.TRIAGED: AttachmentMove.PROCESSED,
     IngestStatus.FAILED: AttachmentMove.FAILED,
     IngestStatus.RETRY: AttachmentMove.LEAVE,
 }

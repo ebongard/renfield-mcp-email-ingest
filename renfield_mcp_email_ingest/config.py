@@ -13,6 +13,8 @@ mailbox's filing tier, and this YAML is safe to keep in a ConfigMap.
 from __future__ import annotations
 
 import os
+from datetime import datetime
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -29,12 +31,13 @@ class ImapCredentials(BaseModel):
 
 
 class Mailbox(BaseModel):
-    """One watched IMAP mailbox. ``id`` is the routing key sent to the backend —
+    """One watched mailbox, IMAP or (``provider: ews``) read-only Exchange. ``id`` is the routing key sent to the backend —
     NOT owner/tier (those are server-side). Credentials are referenced by ENV-VAR
     NAME (kept in a Secret), never inlined."""
 
     id: str
-    host: str
+    provider: Literal["imap", "ews"] = "imap"
+    host: str = ""
     port: int = 993
     ssl: bool = True
     username_env: str
@@ -44,6 +47,13 @@ class Mailbox(BaseModel):
     # They are created on connect if missing.
     processed_folder: str = "Verarbeitet"
     failed_folder: str = "Fehler"
+    # ews only: the endpoint, the interval, and the moment before which mail is
+    # never looked at (with a UTC offset).
+    url: str = ""
+    poll_seconds: int = Field(default=120, ge=30)
+    start_at: datetime | None = None
+    # Send an excerpt of the mail text along, for a backend that judges the mail.
+    send_body: bool = False
 
     @field_validator("id")
     @classmethod
@@ -51,6 +61,17 @@ class Mailbox(BaseModel):
         if not v or not v.strip():
             raise ValueError("mailbox id must be non-empty")
         return v.strip()
+
+    @model_validator(mode="after")
+    def _provider_fields(self):
+        if self.provider == "imap" and not self.host:
+            raise ValueError("an imap mailbox needs a host")
+        if self.provider == "ews":
+            if not self.url.startswith("https://"):
+                raise ValueError("an ews mailbox needs an https:// url")
+            if self.start_at is None or self.start_at.tzinfo is None:
+                raise ValueError("an ews mailbox needs start_at with a UTC offset")
+        return self
 
     @model_validator(mode="after")
     def _folders_distinct(self):

@@ -20,6 +20,10 @@ import hashlib
 from dataclasses import dataclass
 from email import policy
 from email.message import EmailMessage
+from html import unescape
+
+_MAX_BODY_CHARS = 4000
+_MAX_BODY_SOURCE_CHARS = 1_000_000
 
 
 @dataclass(frozen=True)
@@ -39,6 +43,7 @@ class ParsedMessage:
     sender: str
     subject: str
     attachments: tuple[Attachment, ...]
+    body: str = ""  # plain-text excerpt
 
 
 def _decode_header(msg: EmailMessage, name: str) -> str:
@@ -48,6 +53,35 @@ def _decode_header(msg: EmailMessage, name: str) -> str:
         value = msg.get(name)
         return str(value).strip() if value is not None else ""
     except Exception:  # noqa: BLE001 - a malformed header must never crash ingest
+        return ""
+
+
+def _html_words(html: str) -> str:
+    """The visible text of an HTML mail, in one linear pass: a stranger wrote it,
+    and both regexes and ``html.parser`` go quadratic on markup built for that."""
+    first, *pieces = html.split("<")
+    words, hidden = [first], False
+    for piece in pieces:
+        tag, closed, text = piece.partition(">")
+        name = tag[:7].lower()
+        if name.startswith(("script", "style")):
+            hidden = True
+        elif name.startswith(("/script", "/style")):
+            hidden = False
+        if closed and not hidden:
+            words.append(text)
+    return unescape(" ".join(words))
+
+
+def _body_text(msg: EmailMessage) -> str:
+    """An excerpt of the mail text, HTML reduced to its words. Never raises."""
+    try:
+        part = msg.get_body(preferencelist=("plain", "html"))
+        text = part.get_content()[:_MAX_BODY_SOURCE_CHARS] if part is not None else ""
+        if part is not None and part.get_content_subtype() == "html":
+            text = _html_words(text)
+        return " ".join(text.split())[:_MAX_BODY_CHARS]
+    except Exception:  # noqa: BLE001 - a malformed body must never cost the attachments
         return ""
 
 
@@ -97,4 +131,5 @@ def parse_message(raw: bytes) -> ParsedMessage:
         sender=_decode_header(msg, "From"),
         subject=_decode_header(msg, "Subject"),
         attachments=tuple(attachments),
+        body=_body_text(msg),
     )
