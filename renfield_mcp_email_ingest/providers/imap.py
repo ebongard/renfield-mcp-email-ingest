@@ -20,12 +20,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import AsyncIterator
 
 from ..config import Mailbox
 from .base import MailboxProvider, NewMessage
 
 logger = logging.getLogger("renfield-mcp-email-ingest.imap")
+
+# A command connection unused for longer than this is replaced, not reused.
+_CMD_MAX_IDLE_SECONDS = 300
 
 
 def reconnect_delay(attempt: int, base: float = 2.0, cap: float = 60.0) -> float:
@@ -88,6 +92,7 @@ class ImapProvider(MailboxProvider):
         self._idle = None  # aioimaplib client dedicated to IDLE
         self._cmd = None  # aioimaplib client for SEARCH/FETCH/MOVE
         self._cmd_lock = asyncio.Lock()
+        self._cmd_used = 0.0
         self._queue: asyncio.Queue[NewMessage] = asyncio.Queue()
         self._watch_task: asyncio.Task | None = None
         self._connected = False
@@ -122,10 +127,20 @@ class ImapProvider(MailboxProvider):
         return client
 
     async def _ensure_cmd(self):
-        """Return the command connection, lazily (re)establishing it if absent.
-        Callers MUST already hold ``self._cmd_lock``."""
+        """Return the command connection, lazily (re)establishing it if absent
+        or long unused. Callers MUST already hold ``self._cmd_lock``.
+
+        It only works when mail arrives, and servers drop a silent connection
+        (seen: ``BYE timeout`` after 15 minutes). aioimaplib does not report
+        that; the next command just runs into its 30 s timeout. So: no LOGOUT
+        on the old one either, that would wait just as long."""
+        if self._cmd is not None and time.monotonic() - self._cmd_used > _CMD_MAX_IDLE_SECONDS:
+            stale, self._cmd = self._cmd, None
+            if stale.protocol.transport is not None:
+                stale.protocol.transport.close()
         if self._cmd is None:
             self._cmd = await self._new_client()
+        self._cmd_used = time.monotonic()
         return self._cmd
 
     async def connect(self) -> None:
