@@ -73,3 +73,48 @@ async def test_reconnect_resets_both_idle_and_cmd(monkeypatch):
     assert idle.logged_out is True, "idle connection should be reset on reconnect"
     assert cmd.logged_out is True, "command connection MUST be reset on reconnect"
     assert p._idle is None and p._cmd is None
+
+
+async def test_search_survives_a_command_connection_the_server_dropped(monkeypatch):
+    """A real aioimaplib client against a server that says BYE to a silent
+    command connection: the next SEARCH must work, and at once."""
+    logins = []
+
+    async def serve(reader, writer):
+        writer.write(b"* OK ready\r\n")
+        n = None
+        while line := await reader.readline():
+            tag, cmd = line.split()[0], line.upper()
+            if b"CAPABILITY" in cmd:
+                writer.write(b"* CAPABILITY IMAP4rev1 IDLE\r\n")
+            elif b"LOGIN" in cmd:
+                logins.append(tag)
+                n = len(logins)
+            elif b"SEARCH" in cmd:
+                writer.write(b"* SEARCH %d\r\n" % n)
+            writer.write(tag + b" OK done\r\n")
+            if b"SEARCH" in cmd and n == 1:
+                writer.write(b"* BYE timeout\r\n")
+                await writer.drain()
+                break
+        writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    monkeypatch.setenv("U", "user")
+    monkeypatch.setenv("P", "pass")
+    box = _mailbox().model_copy(update={
+        "host": "127.0.0.1", "port": server.sockets[0].getsockname()[1], "ssl": False,
+        "username_env": "U", "password_env": "P",
+    })
+    p = ImapProvider(box)
+    try:
+        assert await p.list_unseen() == ["1"]
+        await asyncio.sleep(0.1)
+        p._cmd_used -= imap_mod._CMD_MAX_IDLE_SECONDS + 1
+        assert await asyncio.wait_for(p.list_unseen(), timeout=3) == ["2"]
+        # In regular use the connection is kept.
+        await p.list_unseen()
+        assert len(logins) == 2
+    finally:
+        await p.stop()
+        server.close()
