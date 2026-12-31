@@ -11,7 +11,8 @@ Two differences from IMAP follow from that:
 * Nothing on the server says what was handled. The memory is this process plus
   the backend, which judges an attachment once however often it is pushed. After
   a restart the last ``_LOOKBACK`` is offered again, never anything received
-  before the mailbox's ``start_at``.
+  before the mailbox's ``start_at``. Only ``list_between``, asked for by the
+  owner, goes further back.
 """
 
 from __future__ import annotations
@@ -33,7 +34,16 @@ _CALL_TIMEOUT_S = 180
 _GIVE_UP_PAUSE_S = 1800
 
 
+def _ews_time(moment: datetime):
+    from exchangelib import UTC, EWSDateTime
+
+    utc = moment.astimezone(timezone.utc)
+    return EWSDateTime(utc.year, utc.month, utc.day, utc.hour, utc.minute, utc.second, tzinfo=UTC)
+
+
 class EwsProvider(MailboxProvider):
+    can_catch_up = True
+
     def __init__(self, mailbox: Mailbox):
         super().__init__(mailbox.id)
         self._mailbox = mailbox
@@ -43,6 +53,7 @@ class EwsProvider(MailboxProvider):
         self._connected = False
         self._last_error: str | None = None
         self._stopped = asyncio.Event()
+        self.day_zone = mailbox.start_at.tzinfo
 
     # -- blocking Exchange calls (run in a thread) --
 
@@ -68,23 +79,42 @@ class EwsProvider(MailboxProvider):
         return max(self._mailbox.start_at, datetime.now(timezone.utc) - _LOOKBACK)
 
     def _list(self) -> list[str]:
-        from exchangelib import UTC, EWSDateTime
+        return self._find(self._open().inbox, datetime_received__gte=_ews_time(self._since()))
 
-        since = self._since().astimezone(timezone.utc)
-        start = EWSDateTime(
-            since.year, since.month, since.day, since.hour, since.minute, since.second, tzinfo=UTC
-        )
-        found = (
-            self._open().inbox.filter(datetime_received__gte=start, has_attachments=True)
-            .only("id", "changekey")
-            .order_by("datetime_received")
-        )
+    def _find(self, folder, **period) -> list[str]:
         ids = []
-        for item in found:
+        found = folder.filter(has_attachments=True, **period).only("id", "changekey")
+        for item in found.order_by("datetime_received"):
             if isinstance(item, Exception):
                 raise item
             ids.append(item.id)
         return ids
+
+    def _mail_folders(self) -> list:
+        """Every folder of received mail, at any depth."""
+        from exchangelib.folders import (
+            Conflicts, DeletedItems, Drafts, JunkEmail, Outbox, SentItems, SyncIssues,
+        )
+
+        # Told apart by Exchange's own ids, not by their translated names.
+        left_out = (Conflicts, DeletedItems, Drafts, JunkEmail, Outbox, SentItems, SyncIssues)
+        folders, waiting = [], [self._open().msg_folder_root]
+        while waiting:
+            for folder in waiting.pop().children:
+                if isinstance(folder, left_out):
+                    continue  # with everything below it
+                waiting.append(folder)
+                if (folder.folder_class or "IPF.Note").startswith("IPF.Note"):
+                    folders.append(folder)
+        return folders
+
+    def _list_between(self, since: datetime, before: datetime) -> tuple[int, list[str]]:
+        folders, ids = self._mail_folders(), []
+        for folder in folders:
+            ids += self._find(
+                folder, datetime_received__gte=_ews_time(since), datetime_received__lt=_ews_time(before)
+            )
+        return len(folders), ids
 
     def _fetch(self, uid: str) -> bytes | None:
         from exchangelib.errors import ErrorItemNotFound, ErrorMimeContentConversionFailed
@@ -148,6 +178,12 @@ class EwsProvider(MailboxProvider):
         if raw is None:
             self._done.add(uid)
         return raw
+
+    async def list_between(self, since: datetime, before: datetime) -> tuple[int, list[str]]:
+        return await self._call(self._list_between, since, before)
+
+    async def fetch_between(self, uid: str) -> bytes | None:
+        return await self._call(self._fetch, uid)
 
     async def move_message(self, uid: str, folder: str) -> None:
         self._done.add(uid)

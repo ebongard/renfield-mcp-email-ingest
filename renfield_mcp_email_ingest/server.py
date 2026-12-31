@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """renfield-mcp-email-ingest — the FastMCP server.
 
-Runs the streamable-http MCP server (read-only ops tools) AND launches one
+Runs the streamable-http MCP server (ops tools, catch-up on past mail) AND launches one
 event-driven IMAP-IDLE watcher daemon per configured mailbox (via an explicit
 asyncio launch). The watch loop pushes email attachments into Renfield; the tools
 expose connection + unseen-count visibility. Core logic lives in mcp-free modules
@@ -58,6 +58,30 @@ async def list_mailboxes() -> dict:
 async def list_unseen(mailbox: str) -> dict:
     """List the UIDs of UNSEEN (unprocessed) messages in a mailbox's inbox."""
     return await t.list_unseen(_reg(), mailbox)
+
+
+@mcp.tool()
+async def import_past_mail(first_day: str, last_day: str, mailbox: str = "") -> dict:
+    """Search a mailbox for invoices received in a past period, compare them with what is
+    already imported, and import the missing ones. Only STARTS the search and returns at
+    once; it takes minutes. Ask import_past_mail_status for the outcome. Safe to repeat:
+    nothing is imported twice.
+
+    Args:
+        first_day: First day of the period, YYYY-MM-DD
+        last_day: Last day of the period, included, YYYY-MM-DD
+        mailbox: Mailbox id; leave empty when there is only one
+    """
+    return await t.import_past_mail(_reg(), first_day, last_day, mailbox)
+
+
+@mcp.tool()
+async def import_past_mail_status(mailbox: str = "") -> dict:
+    """How far the last import_past_mail has come and what it found, as numbers of
+    attachments: newly_imported, already_imported, waiting_for_review (the user decides on
+    the review page), private_invoice_not_imported, no_invoice,
+    invoice_decided_earlier_not_imported, failed, not_finished_try_again."""
+    return await t.import_past_mail_status(_reg(), mailbox)
 
 
 async def _serve() -> None:

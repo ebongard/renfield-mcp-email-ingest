@@ -15,6 +15,7 @@ from __future__ import annotations
 import abc
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from datetime import datetime, tzinfo
 
 
 @dataclass(frozen=True)
@@ -86,6 +87,21 @@ class MailboxProvider(abc.ABC):
         """The message's retries ran out. True = this provider offers it again
         later by itself; False (IMAP) = the engine parks it."""
         return False
+
+    #: Whether ``list_between`` / ``fetch_between`` work here (Exchange only: an
+    #: IMAP inbox is emptied as it is handled, there is nothing to catch up on).
+    can_catch_up = False
+    #: Where a day begins, for ``list_between``.
+    day_zone: tzinfo | None = None
+
+    async def list_between(self, since: datetime, before: datetime) -> tuple[int, list[str]]:
+        """(folders searched, messages with attachments received in the period),
+        in every mail folder, whatever was handled before."""
+        raise NotImplementedError
+
+    async def fetch_between(self, uid: str) -> bytes | None:
+        """A message of ``list_between``, without touching the watcher's memory."""
+        raise NotImplementedError
 
     @property
     @abc.abstractmethod

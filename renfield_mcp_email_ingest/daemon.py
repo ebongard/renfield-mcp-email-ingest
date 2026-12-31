@@ -19,6 +19,7 @@ from pathlib import Path
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
+from .catch_up import CatchUp
 from .config import Config, Mailbox, load_mailboxes
 from .engine import MessageEngine
 from .notify import LogNotifier, Notifier
@@ -51,6 +52,7 @@ class MailboxDaemonManager:
         self._providers: dict[str, MailboxProvider] = {}
         self._engines: dict[str, MessageEngine] = {}
         self._tasks: dict[str, asyncio.Task] = {}
+        self._catch_ups: dict[str, CatchUp] = {}
         self._yaml_observer: Observer | None = None
         self._reload_handle: asyncio.TimerHandle | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -145,6 +147,8 @@ class MailboxDaemonManager:
         self._mailboxes[mailbox.id] = mailbox
         self._providers[mailbox.id] = provider
         self._engines[mailbox.id] = engine
+        if provider.can_catch_up:
+            self._catch_ups[mailbox.id] = CatchUp(provider, engine)
 
     def _launch(self, name: str) -> None:
         self._tasks[name] = asyncio.create_task(self._engines[name].run())
@@ -154,6 +158,9 @@ class MailboxDaemonManager:
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        catch_up = self._catch_ups.pop(name, None)
+        if catch_up is not None:
+            await catch_up.stop()
         engine = self._engines.pop(name, None)
         if engine is not None:
             try:
@@ -208,6 +215,10 @@ class MailboxDaemonManager:
 
     def get(self, name: str) -> MailboxProvider | None:
         return self._providers.get(name)
+
+    def catch_ups(self) -> dict[str, CatchUp]:
+        """By mailbox, those that have one."""
+        return dict(self._catch_ups)
 
 
 class _YamlChangeHandler(FileSystemEventHandler):

@@ -106,10 +106,20 @@ renfield-mcp-email-ingest-scan            # all mailboxes
 renfield-mcp-email-ingest-scan buchhaltung
 ```
 
-## MCP tools (read-only ops visibility)
+## MCP tools
 
 - `list_mailboxes` — configured mailboxes + connection state.
 - `list_unseen(mailbox)` — UIDs of unprocessed messages in a mailbox's inbox.
+- `import_past_mail(first_day, last_day, mailbox="")` — Exchange mailboxes only:
+  offers the backend all mail with attachments received in the period, also from
+  before `start_at`. It searches the inbox and every other mail folder except
+  sent, drafts, outbox, junk and deleted items. Starts in the background, one run
+  per mailbox. The mailbox is only read; the backend judges each attachment and
+  recognises what it already holds, so a repeat imports nothing twice.
+- `import_past_mail_status(mailbox="")` — progress and outcome, as numbers only.
+  Kept in memory: gone after a restart.
+
+The endpoint has no authentication of its own: expose it inside the cluster only.
 
 The auto-push watcher is the primary job and needs no MCP call to function.
 
