@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 from datetime import datetime
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -52,6 +53,10 @@ class Mailbox(BaseModel):
     url: str = ""
     poll_seconds: int = Field(default=120, ge=30)
     start_at: datetime | None = None
+    # ews only: the zone in which a day begins when a past period is asked for,
+    # e.g. Europe/Berlin. Without it the fixed offset of start_at applies, which
+    # is an hour off in the other half of the year.
+    time_zone: str | None = None
     # Send an excerpt of the mail text along, for a backend that judges the mail.
     send_body: bool = False
 
@@ -61,6 +66,16 @@ class Mailbox(BaseModel):
         if not v or not v.strip():
             raise ValueError("mailbox id must be non-empty")
         return v.strip()
+
+    @field_validator("time_zone")
+    @classmethod
+    def _known_zone(cls, v: str | None) -> str | None:
+        if v is not None:
+            try:
+                ZoneInfo(v)
+            except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+                raise ValueError(f"unknown time_zone {v!r}") from exc
+        return v
 
     @model_validator(mode="after")
     def _provider_fields(self):

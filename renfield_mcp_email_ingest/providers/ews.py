@@ -22,9 +22,10 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from ..config import Mailbox
-from .base import MailboxProvider, NewMessage
+from .base import MailboxProvider, MessageError, NewMessage
 
 logger = logging.getLogger("renfield-mcp-email-ingest.ews")
 
@@ -53,7 +54,7 @@ class EwsProvider(MailboxProvider):
         self._connected = False
         self._last_error: str | None = None
         self._stopped = asyncio.Event()
-        self.day_zone = mailbox.start_at.tzinfo
+        self.day_zone = ZoneInfo(mailbox.time_zone) if mailbox.time_zone else mailbox.start_at.tzinfo
 
     # -- blocking Exchange calls (run in a thread) --
 
@@ -96,25 +97,36 @@ class EwsProvider(MailboxProvider):
             Conflicts, DeletedItems, Drafts, JunkEmail, Outbox, SentItems, SyncIssues,
         )
 
-        # Told apart by Exchange's own ids, not by their translated names.
+        # The library also picks these classes by NAME, so ``is_distinguished`` has
+        # to agree: somebody's own folder called "Drafts" is searched.
         left_out = (Conflicts, DeletedItems, Drafts, JunkEmail, Outbox, SentItems, SyncIssues)
-        folders, waiting = [], [self._open().msg_folder_root]
+        account = self._open()
+        # The library keeps the tree for as long as the account lives.
+        account.root.clear_cache()
+        folders, waiting = [], [account.msg_folder_root]
         while waiting:
             for folder in waiting.pop().children:
-                if isinstance(folder, left_out):
+                if isinstance(folder, left_out) and folder.is_distinguished:
                     continue  # with everything below it
                 waiting.append(folder)
                 if (folder.folder_class or "IPF.Note").startswith("IPF.Note"):
                     folders.append(folder)
         return folders
 
-    def _list_between(self, since: datetime, before: datetime) -> tuple[int, list[str]]:
-        folders, ids = self._mail_folders(), []
-        for folder in folders:
-            ids += self._find(
-                folder, datetime_received__gte=_ews_time(since), datetime_received__lt=_ews_time(before)
-            )
-        return len(folders), ids
+    def _find_between(self, folder, since: datetime, before: datetime) -> list[str]:
+        return self._find(
+            folder, datetime_received__gte=_ews_time(since), datetime_received__lt=_ews_time(before)
+        )
+
+    def _fetch_between(self, uid: str) -> bytes | None:
+        from exchangelib.errors import ErrorServerBusy, ResponseMessageError
+
+        try:
+            return self._fetch(uid)
+        except ErrorServerBusy:
+            raise
+        except ResponseMessageError as exc:
+            raise MessageError(type(exc).__name__) from exc
 
     def _fetch(self, uid: str) -> bytes | None:
         from exchangelib.errors import ErrorItemNotFound, ErrorMimeContentConversionFailed
@@ -180,10 +192,14 @@ class EwsProvider(MailboxProvider):
         return raw
 
     async def list_between(self, since: datetime, before: datetime) -> tuple[int, list[str]]:
-        return await self._call(self._list_between, since, before)
+        # One call per folder: the time limit is for a call, not for the mailbox.
+        folders, ids = await self._call(self._mail_folders), []
+        for folder in folders:
+            ids += await self._call(self._find_between, folder, since, before)
+        return len(folders), ids
 
     async def fetch_between(self, uid: str) -> bytes | None:
-        return await self._call(self._fetch, uid)
+        return await self._call(self._fetch_between, uid)
 
     async def move_message(self, uid: str, folder: str) -> None:
         self._done.add(uid)

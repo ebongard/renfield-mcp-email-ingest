@@ -85,7 +85,9 @@ GetItem are sent, nothing is moved or marked as read. It asks every
 `poll_seconds` (default 120) for mail with attachments received after `start_at`
 (required). After a restart the last 14 days are offered again; the backend
 recognises what it already handled. `send_body: true` adds an excerpt of the
-mail text for a backend mailbox with invoice triage. See
+mail text for a backend mailbox with invoice triage. Set `time_zone` (e.g.
+`Europe/Berlin`) so that a past period asked for with `import_past_mail` begins
+and ends at local midnight all year round. See
 `config/mailboxes.example.yaml`.
 
 ## Run

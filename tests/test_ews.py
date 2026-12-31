@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from renfield_mcp_email_ingest.config import Config, Mailbox
 from renfield_mcp_email_ingest.contract import AttachmentMove
 from renfield_mcp_email_ingest.engine import MessageEngine
+from renfield_mcp_email_ingest.providers.base import MessageError
 from renfield_mcp_email_ingest.providers.ews import EwsProvider
 from renfield_mcp_email_ingest.pusher import PushOutcome
 from renfield_mcp_email_ingest.registry import make_provider
@@ -72,6 +73,7 @@ class FakeExchange:
         self.mails: dict[str, bytes] = {}
         self.elsewhere: dict[str, dict[str, bytes]] = {}  # folder id -> mails
         self.unconvertible: set[str] = set()
+        self.corrupt: set[str] = set()
         self.ops: list[str] = []
         self.searched: list[str] = []
         self.bodies: list[str] = []
@@ -138,6 +140,8 @@ class FakeExchange:
             ))
         if op == "GetItem":
             uid = re.search(r'ItemId Id="([^"]+)"', body).group(1)
+            if uid in self.corrupt:
+                return _response(op, "<m:Items/>", "ErrorCorruptData")
             if uid in self.unconvertible:
                 return _response(op, "<m:Items/>", "ErrorMimeContentConversionFailed")
             mails = {**self.mails, **{k: v for m in self.elsewhere.values() for k, v in m.items()}}
@@ -269,7 +273,7 @@ async def test_outage_is_reported_once_and_recovers(exchange):
 
 
 @pytest.mark.parametrize("bad", [
-    {"url": "http://x"}, {"start_at": None}, {"start_at": "2026-01-01T00:00:00"}, {"poll_seconds": 1},
+    {"time_zone": "Europe/Nowhere"}, {"url": "http://x"}, {"start_at": None}, {"start_at": "2026-01-01T00:00:00"}, {"poll_seconds": 1},
 ])
 def test_config_is_checked(bad):
     with pytest.raises(ValidationError):
@@ -316,3 +320,29 @@ async def test_past_mail_comes_from_every_folder_of_received_mail(exchange):
     # The watcher knows nothing of it, and nothing was changed.
     assert await provider.fetch_between("in-own") is not None and provider._done == set()
     assert set(exchange.ops) <= READ_ONLY
+
+
+async def test_a_day_begins_at_local_midnight_in_summer_too(exchange):
+    provider = _provider(exchange, start_at="2026-12-28T17:00:00+01:00", time_zone="Europe/Berlin")
+    zone = provider.day_zone
+    await provider.list_between(datetime(2026, 7, 1, tzinfo=zone), datetime(2026, 8, 1, tzinfo=zone))
+    find = next(b for b in exchange.bodies if "FindItem" in b)
+    assert re.findall(r'Value="(20[^"]+)"', find) == ["2026-06-30T22:00:00Z", "2026-07-31T22:00:00Z"]
+
+
+async def test_folders_are_looked_up_anew_and_not_judged_by_their_name(exchange, monkeypatch):
+    provider = _provider(exchange)
+    period = datetime(2026, 12, 1, tzinfo=timezone.utc), datetime(2027, 1, 1, tzinfo=timezone.utc)
+    await provider.list_between(*period)
+    # Made later by the mailbox's owner, with a name the library takes for Exchange's own.
+    monkeypatch.setitem(OWN, "mine", ("msgfolderroot", "IPF.Note", "Drafts"))
+    exchange.elsewhere["mine"] = {"in-mine": build_message(attachments=[PDF])}
+    folders, ids = await provider.list_between(*period)
+    assert folders == 5 and ids == ["in-mine"]
+
+
+async def test_a_corrupt_message_is_told_from_an_outage(exchange):
+    provider = _provider(exchange)
+    exchange.corrupt.add("AAMk1")
+    with pytest.raises(MessageError, match="ErrorCorruptData"):
+        await provider.fetch_between("AAMk1")

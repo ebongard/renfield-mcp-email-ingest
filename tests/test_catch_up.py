@@ -13,6 +13,7 @@ from renfield_mcp_email_ingest.config import Config, Mailbox
 from renfield_mcp_email_ingest.contract import AttachmentMove as Move
 from renfield_mcp_email_ingest.daemon import MailboxDaemonManager
 from renfield_mcp_email_ingest.engine import MessageEngine
+from renfield_mcp_email_ingest.providers.base import MessageError
 from renfield_mcp_email_ingest.pusher import PushOutcome
 
 from .fakes import FakeProvider, FakePusher
@@ -103,6 +104,7 @@ async def test_every_answer_is_counted_under_its_own_name():
         "messages_with_attachments": 3,
         "messages_done": 3,
         "messages_unreadable": 1,
+        "messages_not_loaded_try_again": 0,
         "attachments": {
             "newly_imported": 1,
             "already_imported": 2,
@@ -111,6 +113,7 @@ async def test_every_answer_is_counted_under_its_own_name():
             "private_invoice_not_imported": 1,
             "no_invoice": 1,
             "failed": 1,
+            "skipped_type_or_size": 1,
             "not_finished_try_again": 1,
         },
     }
@@ -203,3 +206,26 @@ async def test_the_daemon_offers_it_for_mailboxes_that_can():
     assert list(manager.catch_ups()) == ["alice"]
     await manager._stop_one("alice")
     assert manager.catch_ups() == {}
+
+
+@pytest.mark.parametrize(("error", "times", "expected"), [
+    (MessageError("ErrorCorruptData"), 99, ("finished", 5, 4)),  # the server answers: skip and go on
+    (TimeoutError(), 2, ("finished", 9, 0)),  # passes when tried again
+    (TimeoutError(), 99, ("failed", 0, 2)),  # nobody answers: give up on the third message
+])
+async def test_a_message_that_does_not_load_does_not_end_the_run(error, times, expected):
+    mail = {str(i): build_message(attachments=[pdf(f"{i}.pdf")]) for i in range(9)}
+    provider, run = run_for(mail, FakePusher(answer("ingested", None, 1)))
+    tries = dict.fromkeys(mail, 0)
+    answers = provider.fetch_between
+
+    async def fetch_between(uid):
+        tries[uid] += 1
+        if int(uid) < 4 and tries[uid] <= times:
+            raise error
+        return await answers(uid)
+
+    provider.fetch_between = fetch_between
+    run.start(*[date(2026, 12, 1)] * 2)
+    report = await finish(run)
+    assert (report["state"], report["messages_done"], report["messages_not_loaded_try_again"]) == expected

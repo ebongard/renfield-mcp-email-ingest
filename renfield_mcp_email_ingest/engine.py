@@ -170,10 +170,12 @@ class MessageEngine:
             (accepted if ok else rejected).append((att, reason))
         return accepted, rejected
 
-    def accepted_attachments(self, raw: bytes) -> list[tuple]:
-        """``(message, attachment)`` for what this mailbox would push of ``raw``."""
+    def accepted_attachments(self, raw: bytes) -> tuple[list[tuple], int]:
+        """``(message, attachment)`` for what this mailbox would push of ``raw``,
+        and how many attachments the gate turned away."""
         parsed = parse_message(raw)
-        return [(parsed, att) for att, _ in self._gate(parsed)[0]]
+        accepted, rejected = self._gate(parsed)
+        return [(parsed, att) for att, _ in accepted], len(rejected)
 
     async def push_attachment(self, parsed, att) -> PushOutcome:
         return await self._pusher.push(

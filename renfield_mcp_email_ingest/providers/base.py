@@ -26,6 +26,10 @@ class NewMessage:
     uid: str
 
 
+class MessageError(Exception):
+    """The server answered, but not with this message; others may still work."""
+
+
 class MailboxProvider(abc.ABC):
     """Access boundary to one IMAP mailbox. Holds the IMAP credentials/session
     the backend must not have."""
@@ -100,7 +104,8 @@ class MailboxProvider(abc.ABC):
         raise NotImplementedError
 
     async def fetch_between(self, uid: str) -> bytes | None:
-        """A message of ``list_between``, without touching the watcher's memory."""
+        """A message of ``list_between``, without touching the watcher's memory.
+        Raises ``MessageError`` when only this message is the problem."""
         raise NotImplementedError
 
     @property

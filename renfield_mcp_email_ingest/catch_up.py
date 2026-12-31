@@ -19,12 +19,17 @@ from datetime import date, datetime, time, timedelta
 
 from .contract import IngestStatus
 from .engine import MessageEngine
-from .providers.base import MailboxProvider
+from .providers.base import MailboxProvider, MessageError
 from .pusher import PushOutcome
 
 logger = logging.getLogger("renfield-mcp-email-ingest.catch-up")
 
 MAX_DAYS = 366
+
+#: Tries per message, and how many messages in a row may fail to load without a
+#: word from the server before the run gives up.
+FETCH_ATTEMPTS = 3
+MAX_LOST_IN_A_ROW = 3
 
 #: For the assistant that asked: without it a model polls until its loop guard stops it.
 WAIT = (
@@ -41,6 +46,7 @@ NO_INVOICE = "no_invoice"
 EARLIER = "invoice_decided_earlier_not_imported"
 FAILED = "failed"
 OPEN = "not_finished_try_again"
+SKIPPED = "skipped_type_or_size"
 
 
 def outcome_of(outcome: PushOutcome) -> str:
@@ -87,7 +93,7 @@ class CatchUp:
         self._last: date | None = None
         self._state = "never_started"
         self._error: str | None = None
-        self._folders = self._messages = self._done = self._unreadable = 0
+        self._folders = self._messages = self._done = self._unreadable = self._not_loaded = 0
         self._counts: Counter[str] = Counter()
 
     @property
@@ -100,7 +106,7 @@ class CatchUp:
             return False
         self._first, self._last = first, last
         self._state, self._error = "running", None
-        self._folders = self._messages = self._done = self._unreadable = 0
+        self._folders = self._messages = self._done = self._unreadable = self._not_loaded = 0
         self._counts = Counter()
         self._task = asyncio.create_task(self._run(first, last))
         return True
@@ -125,6 +131,7 @@ class CatchUp:
                 "messages_with_attachments": self._messages,
                 "messages_done": self._done,
                 "messages_unreadable": self._unreadable,
+                "messages_not_loaded_try_again": self._not_loaded,
                 "attachments": dict(self._counts),
             }
         if self._error is not None:
@@ -140,8 +147,22 @@ class CatchUp:
             self._folders, uids = await self._provider.list_between(since, before)
             self._messages = len(uids)
             logger.info("mailbox %s: catching up on %d message(s)", name, len(uids))
+            lost_in_a_row = 0
             for uid in uids:
-                if not await self._offer(uid):
+                try:
+                    raw = await self._fetch(uid)
+                    lost_in_a_row = 0
+                except Exception as exc:  # noqa: BLE001 - one message must not end the run
+                    lost_in_a_row = 0 if isinstance(exc, MessageError) else lost_in_a_row + 1
+                    if lost_in_a_row >= MAX_LOST_IN_A_ROW:
+                        raise
+                    reason = exc if isinstance(exc, MessageError) else type(exc).__name__
+                    logger.warning("mailbox %s: a message could not be loaded: %s", name, reason)
+                    self._not_loaded += 1
+                    continue
+                if raw is None:
+                    self._unreadable += 1
+                elif not await self._offer(raw):
                     self._state, self._error = "failed", "backend refused the ingest token"
                     return
                 self._done += 1
@@ -151,13 +172,20 @@ class CatchUp:
             self._state, self._error = "failed", type(exc).__name__
             logger.warning("mailbox %s: catch-up failed: %s", name, type(exc).__name__)
 
-    async def _offer(self, uid: str) -> bool:
+    async def _fetch(self, uid: str) -> bytes | None:
+        for attempt in range(1, FETCH_ATTEMPTS + 1):
+            try:
+                return await self._provider.fetch_between(uid)
+            except Exception:  # noqa: BLE001 - the last one is the caller's
+                if attempt == FETCH_ATTEMPTS:
+                    raise
+                await asyncio.sleep(self._retry_base * attempt)
+
+    async def _offer(self, raw: bytes) -> bool:
         """Push one message's attachments until each is settled. False = fatal."""
-        raw = await self._provider.fetch_between(uid)
-        if raw is None:
-            self._unreadable += 1
-            return True
-        attachments = self._engine.accepted_attachments(raw)
+        attachments, skipped = self._engine.accepted_attachments(raw)
+        if skipped:
+            self._counts[SKIPPED] += skipped
         settled: dict[str, str] = {}
         for attempt in range(self._max_attempts):
             if attempt:
