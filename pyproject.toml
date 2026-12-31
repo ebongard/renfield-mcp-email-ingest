@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "renfield-mcp-email-ingest"
-version = "0.2.1"
+version = "0.3.2"
 description = "Email-ingest MCP server: event-driven IMAP-IDLE detection of new mail, attachments pushed into Renfield over REST."
 readme = "README.md"
 license = {text = "MIT"}
@@ -17,6 +17,7 @@ dependencies = [
     "watchdog>=4.0",        # event-driven mailboxes.yaml reload (inotify on Linux)
     "aioimaplib>=1.0.1",    # async IMAP with IDLE (event-driven mail detection)
     "exchangelib>=5.4,<6",  # read-only Exchange (EWS) mailboxes
+    "tzdata",               # time zones by name; the slim image has none
 ]
 
 [project.scripts]

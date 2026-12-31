@@ -85,7 +85,9 @@ GetItem are sent, nothing is moved or marked as read. It asks every
 `poll_seconds` (default 120) for mail with attachments received after `start_at`
 (required). After a restart the last 14 days are offered again; the backend
 recognises what it already handled. `send_body: true` adds an excerpt of the
-mail text for a backend mailbox with invoice triage. See
+mail text for a backend mailbox with invoice triage. Set `time_zone` (e.g.
+`Europe/Berlin`) so that a past period asked for with `import_past_mail` begins
+and ends at local midnight all year round. See
 `config/mailboxes.example.yaml`.
 
 ## Run
@@ -106,10 +108,20 @@ renfield-mcp-email-ingest-scan            # all mailboxes
 renfield-mcp-email-ingest-scan buchhaltung
 ```
 
-## MCP tools (read-only ops visibility)
+## MCP tools
 
 - `list_mailboxes` — configured mailboxes + connection state.
 - `list_unseen(mailbox)` — UIDs of unprocessed messages in a mailbox's inbox.
+- `import_past_mail(first_day, last_day, mailbox="")` — Exchange mailboxes only:
+  offers the backend all mail with attachments received in the period, also from
+  before `start_at`. It searches the inbox and every other mail folder except
+  sent, drafts, outbox, junk and deleted items. Starts in the background, one run
+  per mailbox. The mailbox is only read; the backend judges each attachment and
+  recognises what it already holds, so a repeat imports nothing twice.
+- `import_past_mail_status(mailbox="")` — progress and outcome, as numbers only.
+  Kept in memory: gone after a restart.
+
+The endpoint has no authentication of its own: expose it inside the cluster only.
 
 The auto-push watcher is the primary job and needs no MCP call to function.
 

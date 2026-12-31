@@ -162,6 +162,34 @@ class MessageEngine:
         self._inflight.add(uid)
         await self._process(uid, attempt=0)
 
+    def _gate(self, parsed) -> tuple[list, list]:
+        """(accepted, rejected) attachments, each with the gate's reason."""
+        accepted, rejected = [], []
+        for att in parsed.attachments:
+            ok, reason = classify(self._config, att.filename, len(att.content))
+            (accepted if ok else rejected).append((att, reason))
+        return accepted, rejected
+
+    def accepted_attachments(self, raw: bytes) -> tuple[list[tuple], int]:
+        """``(message, attachment)`` for what this mailbox would push of ``raw``,
+        and how many attachments the gate turned away."""
+        parsed = parse_message(raw)
+        accepted, rejected = self._gate(parsed)
+        return [(parsed, att) for att, _ in accepted], len(rejected)
+
+    async def push_attachment(self, parsed, att) -> PushOutcome:
+        return await self._pusher.push(
+            file_bytes=att.content,
+            filename=att.filename,
+            mailbox_id=self._mailbox.id,
+            message_id=parsed.message_id,
+            sha256=att.sha256,
+            mime=att.mime,
+            sender=parsed.sender,
+            subject=parsed.subject,
+            **({"body": parsed.body} if self._mailbox.send_body else {}),
+        )
+
     async def _process(self, uid: str, attempt: int) -> None:
         try:
             raw = await self._provider.fetch_raw(uid)
@@ -169,12 +197,7 @@ class MessageEngine:
                 self._inflight.discard(uid)  # already moved / vanished
                 return
             parsed = parse_message(raw)
-
-            accepted = []
-            rejected = []
-            for att in parsed.attachments:
-                ok, reason = classify(self._config, att.filename, len(att.content))
-                (accepted if ok else rejected).append((att, reason))
+            accepted, rejected = self._gate(parsed)
 
             if rejected:
                 logger.info(
@@ -185,17 +208,7 @@ class MessageEngine:
 
             outcomes: list[PushOutcome] = []
             for att, _ in accepted:
-                outcome = await self._pusher.push(
-                    file_bytes=att.content,
-                    filename=att.filename,
-                    mailbox_id=self._mailbox.id,
-                    message_id=parsed.message_id,
-                    sha256=att.sha256,
-                    mime=att.mime,
-                    sender=parsed.sender,
-                    subject=parsed.subject,
-                    **({"body": parsed.body} if self._mailbox.send_body else {}),
-                )
+                outcome = await self.push_attachment(parsed, att)
                 outcomes.append(outcome)
                 if outcome.fatal:
                     break  # stop the mailbox; don't push the rest

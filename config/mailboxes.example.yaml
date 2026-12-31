@@ -29,5 +29,6 @@ mailboxes:
   #   username_env: ALICE_EWS_USER
   #   password_env: ALICE_EWS_PASS
   #   start_at: "2026-01-01T00:00:00+01:00"
+  #   time_zone: Europe/Berlin     # where a day begins for import_past_mail
   #   poll_seconds: 120
   #   send_body: true

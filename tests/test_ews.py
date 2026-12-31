@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from renfield_mcp_email_ingest.config import Config, Mailbox
 from renfield_mcp_email_ingest.contract import AttachmentMove
 from renfield_mcp_email_ingest.engine import MessageEngine
+from renfield_mcp_email_ingest.providers.base import MessageError
 from renfield_mcp_email_ingest.providers.ews import EwsProvider
 from renfield_mcp_email_ingest.pusher import PushOutcome
 from renfield_mcp_email_ingest.registry import make_provider
@@ -25,6 +26,31 @@ NS = (
     'xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"'
 )
 READ_ONLY = {"ConvertId", "GetFolder", "FindFolder", "FindItem", "GetItem"}
+#: Exchange's own folders of the fake: id -> (parent, class, name as the server translates it).
+WELL_KNOWN = {
+    "root": ("", "", "Root"),
+    "msgfolderroot": ("root", "IPF.Note", "Oberste Ebene"),
+    "inbox": ("msgfolderroot", "IPF.Note", "Posteingang"),
+    "deleteditems": ("msgfolderroot", "IPF.Note", "Gel\u00f6schte Elemente"),
+    "sentitems": ("msgfolderroot", "IPF.Note", "Gesendet"),
+    "junkemail": ("msgfolderroot", "IPF.Note", "Spam"),
+    "calendar": ("msgfolderroot", "IPF.Appointment", "Kalender"),
+}
+OWN = {
+    "sub": ("inbox", "IPF.Note", "Rechnungen"),
+    "deep": ("sub", "IPF.Note", "2026"),
+    "own": ("msgfolderroot", "IPF.Note", "Ablage"),
+    "gone": ("deleteditems", "IPF.Note", "Alt"),
+}
+
+
+def _folder(fid: str) -> str:
+    parent, cls, name = {**WELL_KNOWN, **OWN}[fid]
+    tag = "CalendarFolder" if fid == "calendar" else "Folder"
+    return (
+        f'<t:{tag}><t:FolderId Id="{fid}" ChangeKey="k"/><t:ParentFolderId Id="{parent}" ChangeKey="k"/>'
+        f"<t:FolderClass>{cls}</t:FolderClass><t:DisplayName>{name}</t:DisplayName></t:{tag}>"
+    )
 OK = PushOutcome(move=AttachmentMove.PROCESSED, status="triaged")
 LATER = PushOutcome(move=AttachmentMove.LEAVE, http_status=503)
 
@@ -45,8 +71,11 @@ def _response(op: str, inner: str, code: str = "NoError") -> str:
 class FakeExchange:
     def __init__(self):
         self.mails: dict[str, bytes] = {}
+        self.elsewhere: dict[str, dict[str, bytes]] = {}  # folder id -> mails
         self.unconvertible: set[str] = set()
+        self.corrupt: set[str] = set()
         self.ops: list[str] = []
+        self.searched: list[str] = []
         self.bodies: list[str] = []
         self.down = False
         fake = self
@@ -79,27 +108,46 @@ class FakeExchange:
         if self.down:
             return ""
         if op == "GetFolder":
+            asked = re.findall(r'FolderId Id="([^"]+)"', body)
+            messages = "".join(
+                f'<m:GetFolderResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>'
+                f"<m:Folders>{_folder(fid)}</m:Folders></m:GetFolderResponseMessage>"
+                if fid in WELL_KNOWN or fid in OWN else
+                '<m:GetFolderResponseMessage ResponseClass="Error"><m:MessageText>x</m:MessageText>'
+                "<m:ResponseCode>ErrorFolderNotFound</m:ResponseCode></m:GetFolderResponseMessage>"
+                for fid in asked
+            )
+            whole = _response(op, "")
+            return re.sub(r"(<m:ResponseMessages>).*(</m:ResponseMessages>)", lambda m: m[1] + messages + m[2], whole)
+        if op == "FindFolder":
+            folders = "".join(_folder(fid) for fid in [*WELL_KNOWN, *OWN] if fid != "root")
             return _response(op, (
-                '<m:Folders><t:Folder><t:FolderId Id="in" ChangeKey="k"/><t:FolderClass>IPF.Note</t:FolderClass>'
-                "<t:DisplayName>Inbox</t:DisplayName></t:Folder></m:Folders>"
+                f'<m:RootFolder TotalItemsInView="{len(WELL_KNOWN) + len(OWN) - 1}" IncludesLastItemInRange="true">'
+                f"<t:Folders>{folders}</t:Folders></m:RootFolder>"
             ))
         if op == "ConvertId":  # exchangelib asks for the server version with it
             return _response(op, "")
         if op == "FindItem":
+            folder = re.search(r'FolderId Id="([^"]+)"', body).group(1)
+            self.searched.append(folder)
+            mails = self.mails if folder == "inbox" else self.elsewhere.get(folder, {})
             items = "".join(
-                f'<t:Message><t:ItemId Id="{i}" ChangeKey="ck"/></t:Message>' for i in self.mails
+                f'<t:Message><t:ItemId Id="{i}" ChangeKey="ck"/></t:Message>' for i in mails
             )
             return _response(op, (
-                f'<m:RootFolder TotalItemsInView="{len(self.mails)}" IncludesLastItemInRange="true">'
+                f'<m:RootFolder TotalItemsInView="{len(mails)}" IncludesLastItemInRange="true">'
                 f"<t:Items>{items}</t:Items></m:RootFolder>"
             ))
         if op == "GetItem":
             uid = re.search(r'ItemId Id="([^"]+)"', body).group(1)
+            if uid in self.corrupt:
+                return _response(op, "<m:Items/>", "ErrorCorruptData")
             if uid in self.unconvertible:
                 return _response(op, "<m:Items/>", "ErrorMimeContentConversionFailed")
-            if uid not in self.mails:
+            mails = {**self.mails, **{k: v for m in self.elsewhere.values() for k, v in m.items()}}
+            if uid not in mails:
                 return _response(op, "<m:Items/>", "ErrorItemNotFound")
-            mime = base64.b64encode(self.mails[uid]).decode()
+            mime = base64.b64encode(mails[uid]).decode()
             return _response(op, (
                 f'<m:Items><t:Message><t:MimeContent CharacterSet="UTF-8">{mime}</t:MimeContent>'
                 f'<t:ItemId Id="{uid}" ChangeKey="ck"/></t:Message></m:Items>'
@@ -225,7 +273,7 @@ async def test_outage_is_reported_once_and_recovers(exchange):
 
 
 @pytest.mark.parametrize("bad", [
-    {"url": "http://x"}, {"start_at": None}, {"start_at": "2026-01-01T00:00:00"}, {"poll_seconds": 1},
+    {"time_zone": "Europe/Nowhere"}, {"url": "http://x"}, {"start_at": None}, {"start_at": "2026-01-01T00:00:00"}, {"poll_seconds": 1},
 ])
 def test_config_is_checked(bad):
     with pytest.raises(ValidationError):
@@ -255,3 +303,46 @@ def test_hostile_html_costs_no_time(piece):
     started = time.monotonic()
     assert len(parse_message(raw).body) <= 4000
     assert time.monotonic() - started < 3
+
+
+async def test_past_mail_comes_from_every_folder_of_received_mail(exchange):
+    exchange.mails["A"] = build_message(attachments=[PDF])
+    for folder in ("sub", "deep", "own", "gone", "deleteditems", "sentitems", "junkemail", "calendar"):
+        exchange.elsewhere[folder] = {f"in-{folder}": build_message(attachments=[PDF])}
+    provider = _provider(exchange, start_at="2026-12-28T17:00:00+01:00")
+    since = datetime(2026, 12, 1, tzinfo=provider.day_zone)
+    folders, ids = await provider.list_between(since, datetime(2027, 1, 1, tzinfo=provider.day_zone))
+    assert sorted(ids) == ["A", "in-deep", "in-own", "in-sub"]
+    assert folders == 4 and sorted(exchange.searched) == ["deep", "inbox", "own", "sub"]
+    find = next(b for b in exchange.bodies if "FindItem" in b)
+    assert "HasAttachments" in find
+    assert re.findall(r'Value="(20[^"]+)"', find) == ["2026-11-30T23:00:00Z", "2026-12-31T23:00:00Z"]
+    # The watcher knows nothing of it, and nothing was changed.
+    assert await provider.fetch_between("in-own") is not None and provider._done == set()
+    assert set(exchange.ops) <= READ_ONLY
+
+
+async def test_a_day_begins_at_local_midnight_in_summer_too(exchange):
+    provider = _provider(exchange, start_at="2026-12-28T17:00:00+01:00", time_zone="Europe/Berlin")
+    zone = provider.day_zone
+    await provider.list_between(datetime(2026, 7, 1, tzinfo=zone), datetime(2026, 8, 1, tzinfo=zone))
+    find = next(b for b in exchange.bodies if "FindItem" in b)
+    assert re.findall(r'Value="(20[^"]+)"', find) == ["2026-06-30T22:00:00Z", "2026-07-31T22:00:00Z"]
+
+
+async def test_folders_are_looked_up_anew_and_not_judged_by_their_name(exchange, monkeypatch):
+    provider = _provider(exchange)
+    period = datetime(2026, 12, 1, tzinfo=timezone.utc), datetime(2027, 1, 1, tzinfo=timezone.utc)
+    await provider.list_between(*period)
+    # Made later by the mailbox's owner, with a name the library takes for Exchange's own.
+    monkeypatch.setitem(OWN, "mine", ("msgfolderroot", "IPF.Note", "Drafts"))
+    exchange.elsewhere["mine"] = {"in-mine": build_message(attachments=[PDF])}
+    folders, ids = await provider.list_between(*period)
+    assert folders == 5 and ids == ["in-mine"]
+
+
+async def test_a_corrupt_message_is_told_from_an_outage(exchange):
+    provider = _provider(exchange)
+    exchange.corrupt.add("AAMk1")
+    with pytest.raises(MessageError, match="ErrorCorruptData"):
+        await provider.fetch_between("AAMk1")
