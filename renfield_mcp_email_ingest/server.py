@@ -64,8 +64,8 @@ async def list_unseen(mailbox: str) -> dict:
 async def import_past_mail(first_day: str, last_day: str, mailbox: str = "") -> dict:
     """Search a mailbox for invoices received in a past period, compare them with what is
     already imported, and import the missing ones. Only STARTS the search and returns at
-    once; it takes minutes. Ask import_past_mail_status for the outcome. Safe to repeat:
-    nothing is imported twice.
+    once; it takes minutes. Then tell the user it is running; do not call
+    import_past_mail_status in the same turn. Safe to repeat: nothing is imported twice.
 
     Args:
         first_day: First day of the period, YYYY-MM-DD
@@ -77,7 +77,8 @@ async def import_past_mail(first_day: str, last_day: str, mailbox: str = "") -> 
 
 @mcp.tool()
 async def import_past_mail_status(mailbox: str = "") -> dict:
-    """How far the last import_past_mail has come and what it found, as numbers of
+    """How far the last import_past_mail has come and what it found. Call it once, when the
+    user asks for the result, never repeatedly to wait for the end. Numbers of
     attachments: newly_imported, already_imported, waiting_for_review (the user decides on
     the review page), private_invoice_not_imported, no_invoice,
     invoice_decided_earlier_not_imported, failed, not_finished_try_again."""

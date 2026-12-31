@@ -26,6 +26,12 @@ logger = logging.getLogger("renfield-mcp-email-ingest.catch-up")
 
 MAX_DAYS = 366
 
+#: For the assistant that asked: without it a model polls until its loop guard stops it.
+WAIT = (
+    "Runs in the background for several minutes. Do NOT ask for the status again now. Answer the "
+    "user: the import is running, they can ask for its result in a few minutes."
+)
+
 #: What the counts mean; the keys of ``result`` in the answer.
 IMPORTED = "newly_imported"
 KNOWN = "already_imported"
@@ -106,11 +112,15 @@ class CatchUp:
             self._state = "stopped"
 
     def report(self) -> dict:
-        report = {"state": self._state}
+        report: dict = {"state": self._state}
+        if self._state == "running":
+            report["next_step"] = WAIT
         if self._first is not None and self._last is not None:
+            report |= {"first_day": self._first.isoformat(), "last_day": self._last.isoformat()}
+            if self.running and not self._folders:
+                # Zeros would read like a result.
+                return report | {"progress": "still searching the mail folders"}
             report |= {
-                "first_day": self._first.isoformat(),
-                "last_day": self._last.isoformat(),
                 "folders_searched": self._folders,
                 "messages_with_attachments": self._messages,
                 "messages_done": self._done,

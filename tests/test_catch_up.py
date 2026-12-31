@@ -92,6 +92,8 @@ async def test_every_answer_is_counted_under_its_own_name():
     reg = Reg(alice=run)
     started = await t.import_past_mail(reg, "2026-12-01", "2026-12-31")
     assert started["started"] is True and started["state"] == "running"
+    # Told to stop asking, and shown no zeros that read like a result.
+    assert "Do NOT ask" in started["next_step"] and "folders_searched" not in started
     await finish(run)
     assert await t.import_past_mail_status(reg) == {
         "state": "finished",
